@@ -2,6 +2,7 @@ import http from 'node:http';
 import path from 'node:path';
 import {fileURLToPath} from 'node:url';
 import {readFile} from 'node:fs/promises';
+import {existsSync} from 'node:fs';
 import sharp from 'sharp';
 import qrcode from 'qrcode-terminal';
 import whatsapp from 'whatsapp-web.js';
@@ -16,9 +17,26 @@ const PORT = 31777;
 const HOST = '127.0.0.1';
 const state = {ready: false, message: 'Démarrage…', sticker: null, revision: 0, busy: false, sending: false, lastDirectRevision: -1};
 
+// Puppeteer's bundled Chrome isn't downloaded here: use TTWA_BROWSER, else the first local Chrome/Edge found.
+const executablePath = [
+  process.env.TTWA_BROWSER,
+  'C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe',
+  'C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe',
+  'C:\\Program Files\\Microsoft\\Edge\\Application\\msedge.exe'
+].find((p) => p && existsSync(p));
+
+// Sous Windows, le navigateur encore ouvert verrouille la session : sa suppression après un LOGOUT
+// échoue (EBUSY) et, sans ce garde-fou, fait planter tout le serveur. WhatsApp Web a déjà effacé la
+// session de son côté et réaffiche un QR code : on continue.
+class WindowsSafeLocalAuth extends LocalAuth {
+  async logout() {
+    try { await super.logout(); } catch (error) { console.warn('Session locale non supprimée (fichiers verrouillés) :', error.message); }
+  }
+}
+
 const wa = new Client({
-  authStrategy: new LocalAuth({dataPath: path.join(__dirname, '.wwebjs_auth')}),
-  puppeteer: {headless: process.env.TTWA_HEADLESS === '1', args: ['--no-sandbox', '--disable-setuid-sandbox']}
+  authStrategy: new WindowsSafeLocalAuth({dataPath: path.join(__dirname, '.wwebjs_auth')}),
+  puppeteer: {executablePath, headless: process.env.TTWA_HEADLESS === '1', args: ['--no-sandbox', '--disable-setuid-sandbox']}
 });
 wa.on('qr', (qr) => {
   state.ready = false;
@@ -60,12 +78,16 @@ function body(req, maxSize) {
     let size = 0;
     req.on('data', (chunk) => {
       size += chunk.length;
-      if (size > maxSize) { reject(new Error(`Taille maximale dépassée (${maxSize} octets).`)); req.destroy(); return; }
+      if (size > maxSize) { reject(Object.assign(new Error(`Taille maximale dépassée (${maxSize} octets).`), {status: 413})); req.destroy(); return; }
       chunks.push(chunk);
     });
     req.on('end', () => resolve(Buffer.concat(chunks)));
     req.on('error', reject);
   });
+}
+async function jsonBody(req, maxSize) {
+  const raw = await body(req, maxSize);
+  try { return JSON.parse(raw.toString('utf8')); } catch { throw Object.assign(new Error('Corps JSON invalide.'), {status: 400}); }
 }
 function summarize() {
   return {
@@ -120,7 +142,7 @@ const server = http.createServer(async (req, res) => {
         return bad(res, 403, 'Import URL autorisé uniquement depuis le Bridge local.');
       }
       if (state.busy || state.sending) return bad(res, 409, 'Conversion ou envoi déjà en cours.');
-      const params = JSON.parse((await body(req, 16384)).toString('utf8'));
+      const params = await jsonBody(req, 16384);
       state.busy = true;
       try {
         const original = await downloadTikTokMedia(params.url);
@@ -145,7 +167,7 @@ const server = http.createServer(async (req, res) => {
       if (!state.ready) return bad(res, 503, 'WhatsApp n’est pas connecté.');
       if (!state.sticker) return bad(res, 400, 'Importe d’abord un sticker TikTok.');
       if (state.busy || state.sending) return bad(res, 409, 'Action déjà en cours.');
-      const values = JSON.parse((await body(req, 8192)).toString('utf8'));
+      const values = await jsonBody(req, 8192);
       const chatId = typeof values.chatId === 'string' ? values.chatId : '';
       const direct = values.direct === true;
       // Empêche qu'un second import remplace le sticker entre son aperçu et son envoi.
@@ -183,7 +205,7 @@ const server = http.createServer(async (req, res) => {
     return bad(res, 404, 'Route inconnue.');
   } catch (error) {
     console.error('[Erreur]', error);
-    if (!res.headersSent && !res.destroyed) bad(res, 500, error.message || 'Erreur interne.');
+    if (!res.headersSent && !res.destroyed) bad(res, error.status || 500, error.message || 'Erreur interne.');
   }
 });
 server.listen(PORT, HOST, () => console.log(`\n🚀 Bridge : http://${HOST}:${PORT}\n   Installe le userscript TikTok puis ouvre cette URL.\n`));
